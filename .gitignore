@@ -1,0 +1,7 @@
+timesformer/pretrained/
+output/
+TemporalModel/ResNet50/
+TemporalModel/TeCNOFeatures/
+TemporalModel/*.npy
+TemporalModel/*.pth
+TemporalOutput/

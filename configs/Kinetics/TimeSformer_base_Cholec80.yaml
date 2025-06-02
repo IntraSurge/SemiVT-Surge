@@ -1,0 +1,65 @@
+TRAIN:
+  ENABLE: True
+  DATASET: '1-20-1fpstrain.pickle'
+  BATCH_SIZE: 16 # Batch size for training, bigger helps with semi-supervised training
+  EVAL_PERIOD: 1
+  CHECKPOINT_PERIOD: 1
+  TRIPLET_MARGIN: 0.3
+  ONLY_SEMI: FALSE # Set to TRUE if only semi-supervised training is needed, then set CHECKPOINT_FILE_PATH to the last checkpoint file path, otherwise set to FALSE
+  CHECKPOINT_FILE_PATH: '' # Path to the checkpoint file to resume training
+  AUTO_RESUME: TRUE # Automatically resume training from the last checkpoint
+  GAMMA: 0.3
+  GAMMA1: 2
+  GAMMA2: 2
+  BETA: 10 
+  DELTA: 0.8
+  EMA: 0.9 # Exponential Moving Average for model parameters
+  WARM_EPOCH: 3 # Number of warm-up epochs before perorming semi-supervised training
+  TRIPLET_MARGIN: 0.3 
+DATA:
+  PATH_TO_DATA_DIR: 
+  NUM_FRAMES: 16
+  SAMPLING_RATE: 0
+  TRAIN_JITTER_SCALES: [224, 224]
+  TRAIN_CROP_SIZE: 224
+  TEST_CROP_SIZE: 224
+  INPUT_CHANNEL_NUM: [3]
+TIMESFORMER:
+  ATTENTION_TYPE: 'divided_space_time'
+  PRETRAIN_PATH: ''
+SOLVER:
+  BASE_LR: 0.005
+  LR_POLICY: steps_with_relative_lrs
+  STEPS: [0, 8, 12, 24]
+  LRS: [1, 0.5, 0.25, 0.125]
+  MAX_EPOCH: 25
+  MOMENTUM: 0.9
+  WEIGHT_DECAY: 1e-4
+  OPTIMIZING_METHOD: sgd
+  FP16: True
+MODEL:
+  MODEL_NAME: vit_base_patch16_224_mix
+  NUM_CLASSES: 7
+  ARCH: vit
+  LOSS_FUNC: cross_entropy
+  DROPOUT_RATE: 0.4
+TEST:
+  ENABLE: True
+  DATASET: kinetics
+  BATCH_SIZE: 1
+  NUM_ENSEMBLE_VIEWS: 1
+  NUM_SPATIAL_CROPS: 1
+  SAVE_RESULTS_PATH: prediction/
+  CHECKPOINT_FILE_PATH: '' # Path to the checkpoint file for testing
+DATA_LOADER:
+  NUM_WORKERS: 16
+  PIN_MEMORY: True
+NUM_GPUS: 1
+NUM_SHARDS: 1
+GLOBAL_BATCH_SIZE: 16 # Global batch size for training, should be equal to BATCH_SIZE * NUM_GPUS * NUM_SHARDS
+RNG_SEED: 0
+OUTPUT_DIR: 
+TENSORBOARD:
+  ENABLE: True
+  CONFUSION_MATRIX:
+    ENABLE: True

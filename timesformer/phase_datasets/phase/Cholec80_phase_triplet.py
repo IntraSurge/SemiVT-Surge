@@ -1,0 +1,764 @@
+import sys
+sys.path.append("/projects/0/prjs0797/Yiping/SVFormer/timesformer")
+print(sys.path)
+
+import os
+import cv2
+import numpy as np
+from numpy.lib.function_base import disp
+import torch
+# import decord
+import pickle
+from PIL import Image
+from torchvision import transforms
+from phase_datasets.transforms.random_erasing import RandomErasing
+import warnings
+from torch.utils.data import Dataset
+import random
+import phase_datasets.transforms.video_transforms as video_transforms
+import phase_datasets.transforms.volume_transforms as volume_transforms
+import matplotlib.pyplot as plt
+import math
+# from phase_datasets.args_utils import get_args
+
+import zipfile
+from io import BytesIO
+from PIL import Image
+
+def spatial_sampling(
+    frames,
+    spatial_idx=-1,
+    min_scale=256,
+    max_scale=320,
+    crop_size=224,
+    random_horizontal_flip=True,
+    inverse_uniform_sampling=False,
+    aspect_ratio=None,
+    scale=None,
+    motion_shift=False,
+):
+    """
+    Perform spatial sampling on the given video frames. If spatial_idx is
+    -1, perform random scale, random crop, and random flip on the given
+    frames. If spatial_idx is 0, 1, or 2, perform spatial uniform sampling
+    with the given spatial_idx.
+    Args:
+        frames (tensor): frames of images sampled from the video. The
+            dimension is `num frames` x `height` x `width` x `channel`.
+        spatial_idx (int): if -1, perform random spatial sampling. If 0, 1,
+            or 2, perform left, center, right crop if width is larger than
+            height, and perform top, center, buttom crop if height is larger
+            than width.
+        min_scale (int): the minimal size of scaling.
+        max_scale (int): the maximal size of scaling.
+        crop_size (int): the size of height and width used to crop the
+            frames.
+        inverse_uniform_sampling (bool): if True, sample uniformly in
+            [1 / max_scale, 1 / min_scale] and take a reciprocal to get the
+            scale. If False, take a uniform sample from [min_scale,
+            max_scale].
+        aspect_ratio (list): Aspect ratio range for resizing.
+        scale (list): Scale range for resizing.
+        motion_shift (bool): Whether to apply motion shift for resizing.
+    Returns:
+        frames (tensor): spatially sampled frames.
+    """
+    assert spatial_idx in [-1, 0, 1, 2]
+    if spatial_idx == -1:
+        if aspect_ratio is None and scale is None:
+            frames, _ = video_transforms.random_short_side_scale_jitter(
+                images=frames,
+                min_size=min_scale,
+                max_size=max_scale,
+                inverse_uniform_sampling=inverse_uniform_sampling,
+            )
+            frames, _ = video_transforms.random_crop(frames, crop_size)
+        else:
+            transform_func = (
+                video_transforms.random_resized_crop_with_shift
+                if motion_shift
+                else video_transforms.random_resized_crop
+            )
+            frames = transform_func(
+                images=frames,
+                target_height=crop_size,
+                target_width=crop_size,
+                scale=scale,
+                ratio=aspect_ratio,
+            )
+        if random_horizontal_flip:
+            frames, _ = video_transforms.horizontal_flip(0.5, frames)
+    else:
+        # The testing is deterministic and no jitter should be performed.
+        # min_scale, max_scale, and crop_size are expect to be the same.
+        assert len({min_scale, max_scale, crop_size}) == 1
+        frames, _ = video_transforms.random_short_side_scale_jitter(
+            frames, min_scale, max_scale
+        )
+        frames, _ = video_transforms.uniform_crop(frames, crop_size, spatial_idx)
+    return frames
+
+
+def tensor_normalize(tensor, mean, std):
+    """
+    Normalize a given tensor by subtracting the mean and dividing the std.
+    Args:
+        tensor (tensor): tensor to normalize.
+        mean (tensor or list): mean value to subtract.
+        std (tensor or list): std to divide.
+    """
+    if tensor.dtype == torch.uint8:
+        tensor = tensor.float()
+        tensor = tensor / 255.0
+    if type(mean) == list:
+        mean = torch.tensor(mean)
+    if type(std) == list:
+        std = torch.tensor(std)
+    tensor = tensor - mean
+    tensor = tensor / std
+    return tensor
+
+def load_image_from_zip(zip_path, image_path):
+    with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+        try:
+            with zip_ref.open(image_path) as file:
+                # Read the image data into a buffer
+                img_data = file.read()
+                
+                # Convert the buffer to a numpy array
+                img_array = np.frombuffer(img_data, np.uint8)
+                
+                # Decode the image using OpenCV
+                img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+                return img
+        except KeyError:
+            raise RuntimeError(f"Image {image_path} not found in zip file {zip_path}")
+
+class PhaseDataset_Cholec80_triplet(Dataset):
+    """Load video phase recognition dataset."""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.anno_path = kwargs.get("anno_path", "data/Cholec80/labels_pkl/train/1fpstrain.pickle")
+        self.data_path = kwargs.get("data_path", "data/Cholec80")
+        self.mode = kwargs.get("mode", "train")  # val/test
+        self.data_strategy = kwargs.get("data_strategy", "online")  # offline
+        self.output_mode = kwargs.get("output_mode", "key_frame")  # all_frame
+        self.cut_black = kwargs.get("cut_black", False)
+        self.clip_len = kwargs.get("clip_len", 16)
+        self.frame_sample_rate = kwargs.get("frame_sample_rate", 2)
+        self.crop_size = kwargs.get("crop_size", 224)
+        self.short_side_size = kwargs.get("short_side_size", 256)
+        self.new_height = kwargs.get("new_height", 256)
+        self.new_width = kwargs.get("new_width", 340)
+        self.keep_aspect_ratio = kwargs.get("keep_aspect_ratio", True)
+        self.args = kwargs.get("args", None)
+
+        self.frame_span = self.clip_len * self.frame_sample_rate
+        self.aug = False
+        self.rand_erase = False
+        if self.mode in ["train"]:
+            self.aug = True
+            if self.args and self.args.reprob > 0:
+                self.rand_erase = True
+
+        self.infos = pickle.load(open(self.anno_path, "rb"))
+        self.dataset_samples = self._make_dataset(self.infos)
+        self.data_type = self.args.data_type if self.args else None
+        self.selected_labels = kwargs.get("selected_labels", None)
+
+
+    def _sample_positive_from_different_video(self, current_video_id, index):
+        """
+        Sample a positive instance from a different video ID.
+        """
+        candidates = [
+            i
+            for i, sample in enumerate(self.dataset_samples)
+            if sample["video_id"] != current_video_id and sample["phase_gt"] == self.dataset_samples[index]["phase_gt"]
+        ]
+        if not candidates:
+            raise ValueError("No positive samples available from different video IDs.")
+        positive_index = random.choice(candidates)
+        return self.dataset_samples[positive_index], positive_index
+    
+    def _sample_negative_from_different_video(self, current_video_id, index):
+        """
+        Sample a negative instance from a different video ID.
+        """
+        candidates = [
+            i
+            for i, sample in enumerate(self.dataset_samples)
+            if sample["video_id"] != current_video_id and sample["phase_gt"] != self.dataset_samples[index]["phase_gt"]
+        ]
+        if not candidates:
+            raise ValueError("No negative samples available from different video IDs.")
+        negative_index = random.choice(candidates)
+        return self.dataset_samples[negative_index], negative_index
+
+    def _sample_anchor_with_label(self, label=None, index=None):
+        """
+        Sample an anchor based on the specified label.
+        If no label is provided, the anchor is sampled using the given index.
+        """
+        if label:
+            candidates = [
+                i
+                for i, sample in enumerate(self.dataset_samples)
+                if sample["phase_gt"] == label
+            ]
+            if not candidates:
+                raise ValueError(f"No samples found with the specified label: {label}")
+            anchor_index = random.choice(candidates)
+        elif index is not None:
+            anchor_index = index
+        else:
+            raise ValueError("Either label or index must be provided for anchor sampling.")
+        
+        return self.dataset_samples[anchor_index], anchor_index
+
+    def __getitem__(self, index):
+        if self.mode == "train":
+            args = self.args
+
+            # Sample anchor
+            anchor_sample, anchor_index = self._sample_anchor_with_label(label=self.selected_labels, index=index)
+            video_id, frame_id, frames = (
+                anchor_sample["video_id"],
+                anchor_sample["frame_id"],
+                anchor_sample["frames"],
+            )
+
+            # Positive sampling
+            positive_sample, positive_index = self._sample_positive_from_different_video(video_id, anchor_index)
+            positive_video_id, positive_frame_id, positive_frames = (
+                positive_sample["video_id"],
+                positive_sample["frame_id"],
+                positive_sample["frames"],
+            )
+
+            negative_sample, negative_index = self._sample_negative_from_different_video(video_id, anchor_index)
+            negative_video_id, negative_frame_id, negative_frames = (
+                negative_sample["video_id"],
+                negative_sample["frame_id"],
+                negative_sample["frames"],
+            )
+
+
+            # Load buffer and labels for anchor sample
+            if self.data_strategy == "online":
+                buffer, phase_labels, sampled_list = self._video_batch_loader(
+                    frames, frame_id, video_id, anchor_index, False
+                )
+                positive_buffer, positive_phase_labels, _ = self._video_batch_loader(
+                    positive_frames, positive_frame_id, positive_video_id, positive_index, False
+                )
+                negative_buffer, negative_phase_labels, _ = self._video_batch_loader(
+                    negative_frames, negative_frame_id, negative_video_id, negative_index, False
+                )
+
+            elif self.data_strategy == "offline":
+                buffer, phase_labels, sampled_list = self._video_batch_loader_for_key_frames(
+                    frames, frame_id, video_id, anchor_index, False
+                )
+                positive_buffer, positive_phase_labels, _ = self._video_batch_loader_for_key_frames(
+                    positive_frames, positive_frame_id, positive_video_id, positive_index, False
+                )
+                negative_buffer, negative_phase_labels, _ = self._video_batch_loader_for_key_frames(
+                    negative_frames, negative_frame_id, negative_video_id, negative_index, False
+                )
+
+
+            # Data augmentation
+            buffer = self._aug_frame(buffer, args)
+            positive_buffer = self._aug_frame(positive_buffer, args)
+            negative_buffer = self._aug_frame(negative_buffer, args)
+
+            if self.data_type == "fp16":
+                buffer = buffer.to(torch.float16)
+                positive_buffer = positive_buffer.to(torch.float16)
+                negative_buffer = negative_buffer.to(torch.float16)
+            elif self.data_type == "bf16":
+                buffer = buffer.to(torch.bfloat16)
+                positive_buffer = positive_buffer.to(torch.bfloat16)
+                negative_buffer = negative_buffer.to(torch.bfloat16)
+
+            meta_label = f"{anchor_index}_{video_id}_{frame_id}"
+            meta_label_positive = f"{positive_index}_{positive_video_id}_{positive_frame_id}"
+            meta_label_negative = f"{negative_index}_{negative_video_id}_{negative_frame_id}"
+
+            # Output according to the output_mode
+            if self.output_mode == "key_frame":
+                if self.data_strategy == "offline":
+                    return (
+                        buffer,
+                        phase_labels[self.clip_len // 2],
+                        positive_buffer,
+                        positive_phase_labels[self.clip_len // 2],
+                        negative_buffer,
+                        negative_phase_labels[self.clip_len // 2],
+                        meta_label,
+                        meta_label_positive,
+                        meta_label_negative,
+                    )
+                elif self.data_strategy == "online":
+                    return (
+                        buffer,
+                        phase_labels[-1],
+                        positive_buffer,
+                        positive_phase_labels[-1],
+                        negative_buffer,
+                        negative_phase_labels[-1],
+                        meta_label,
+                        meta_label_positive,
+                        meta_label_negative,
+                    )
+            elif self.output_mode == "all_frame":
+                return (
+                    buffer,
+                    phase_labels,
+                    positive_buffer,
+                    positive_phase_labels,
+                    negative_buffer,
+                    negative_phase_labels,
+                    meta_label,
+                    meta_label_positive,
+                    meta_label_negative,
+                )
+
+    def filter_black(self, image):
+        binary_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        _, binary_image2 = cv2.threshold(binary_image, 15, 255, cv2.THRESH_BINARY)
+        binary_image2 = cv2.medianBlur(
+            binary_image2, 19
+        )  # filter the noise, need to adjust the parameter based on the dataset
+        x = binary_image2.shape[0]
+        y = binary_image2.shape[1]
+
+        edges_x = []
+        edges_y = []
+        for i in range(x):
+            for j in range(10, y - 10):
+                if binary_image2.item(i, j) != 0:
+                    edges_x.append(i)
+                    edges_y.append(j)
+
+        if not edges_x:
+            return image
+
+        left = min(edges_x)  # left border
+        right = max(edges_x)  # right
+        width = right - left
+        bottom = min(edges_y)  # bottom
+        top = max(edges_y)  # top
+        height = top - bottom
+
+        pre1_picture = image[left : left + width, bottom : bottom + height]
+        return pre1_picture
+
+    def _aug_frame(
+        self,
+        buffer,
+        args,
+    ):
+        aug_transform = video_transforms.create_random_augment(
+            input_size=(self.crop_size, self.crop_size),
+            auto_augment=args.aa,
+            interpolation=args.train_interpolation,
+        )
+        # if self.cut_black:
+        #     dim = (int(buffer[0].shape[1] / buffer[0].shape[0] * 300), 300)
+        #     buffer = [cv2.resize(frame, dim) for frame in buffer]
+        #     buffer = [self.filter_black(frame) for frame in buffer]
+        #     buffer = [cv2.resize(frame, (250, 250)) for frame in buffer]
+
+        buffer = [transforms.ToPILImage()(frame) for frame in buffer]
+        buffer = aug_transform(buffer)
+
+        # for k in range(len(buffer)):
+        #     img = cv2.cvtColor(np.asarray(buffer[k]), cv2.COLOR_RGB2BGR)
+        #     cv2.imshow(str(k), img)
+        #     cv2.waitKey()
+
+        buffer = [transforms.ToTensor()(img) for img in buffer]
+        buffer = torch.stack(buffer)  # T C H W
+        buffer = buffer.permute(0, 2, 3, 1)  # T H W C
+
+        # T H W C
+        buffer = tensor_normalize(buffer, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+
+        # T H W C -> C T H W.
+        buffer = buffer.permute(3, 0, 1, 2)
+        # Perform data augmentation.
+        scl, asp = (
+            [0.7, 1.0],
+            [0.75, 1.3333],
+        )
+
+        buffer = spatial_sampling(
+            buffer,
+            spatial_idx=-1,
+            min_scale=256,
+            max_scale=320,
+            crop_size=self.crop_size,
+            random_horizontal_flip=True,
+            inverse_uniform_sampling=False,
+            aspect_ratio=asp,
+            scale=scl,
+            motion_shift=False,
+        )
+
+        if self.rand_erase:
+            erase_transform = RandomErasing(
+                args.reprob,
+                mode=args.remode,
+                max_count=args.recount,
+                num_splits=args.recount,
+                device="cpu",
+            )
+            buffer = buffer.permute(1, 0, 2, 3)
+            buffer = erase_transform(buffer)
+            buffer = buffer.permute(1, 0, 2, 3)
+
+        # Vis
+        # for k in range(buffer.shape[1]):
+        #     img = cv2.cvtColor(np.asarray(buffer[:,k,:,:]).transpose(1,2,0), cv2.COLOR_RGB2BGR)
+        #     cv2.imshow(str(k), img)
+        #     cv2.waitKey()
+        return buffer
+
+    def _make_dataset(self, infos):
+        frames = []
+        for video_id in infos.keys():
+            data = infos[video_id]
+            for line_info in data:
+                # line format: unique_id, frame_id, video_id, tool_gt, phase_gt, phase_name, fps, frames
+                if len(line_info) < 8:
+                    raise (
+                        RuntimeError(
+                            "Video input format is not correct, missing one or more element. %s"
+                            % line_info
+                        )
+                    )
+                img_path = os.path.join(
+                    self.data_path,
+                    "frames",
+                    line_info["video_id"] + ".zip",
+                    str(line_info["original_frame_id"]).zfill(5) + ".png"
+                    if "original_frame_id" in line_info
+                    else str(line_info["frame_id"]).zfill(5) + ".png",
+                )
+                line_info["img_path"] = img_path
+                frames.append(line_info)
+        return frames
+
+    def _video_batch_loader(self, duration, indice, video_id, index, cut_black):
+        offset_value = index - indice
+        # print("offset_value", offset_value)
+        # print("indice", indice)
+        # print("index", index)
+        frame_sample_rate = self.frame_sample_rate
+        sampled_list = []
+        frame_id_list = []
+        label = self.dataset_samples[index]["phase_gt"]
+        for i, _ in enumerate(range(0, self.clip_len)):
+            frame_id = indice
+            label_i = self.dataset_samples[frame_id + offset_value]["phase_gt"]
+            # print("frame_id", frame_id, label_i)
+            # TODO: added this line to check the label_i to ensure label consistency, double check this
+            if label_i != label:
+                continue
+            else:
+                frame_id_list.append(frame_id)
+            if self.frame_sample_rate == -1:
+                frame_sample_rate = random.randint(1, 5)
+            elif self.frame_sample_rate == 0:
+                frame_sample_rate = 2**i
+            elif self.frame_sample_rate == -2:
+                frame_sample_rate = 1 if 2 * i == 0 else 2 * i
+            if indice - frame_sample_rate >= 0:
+                indice -= frame_sample_rate
+        if len(frame_id_list) != self.clip_len:
+            # padding
+            frame_id_list = [frame_id_list[0]] * (self.clip_len - len(frame_id_list)) + frame_id_list
+            # print('padding')
+            # print(frame_id_list)
+
+        sampled_list = sorted([i + offset_value for i in frame_id_list])
+        # print(frame_id_list)
+        sampled_image_list = []
+        sampled_label_list = []
+        image_name_list = []
+        for num, image_index in enumerate(sampled_list):
+            try:
+                image_name_list.append(self.dataset_samples[image_index]["img_path"])
+                path = self.dataset_samples[image_index]["img_path"]
+                path = path.replace("frames", "Cholec80-splits-256px_1fps")
+                # print(path)
+                if cut_black:
+                    path = path.replace('frames', 'frames_cutmargin')
+                    
+                # TODO: check the implementation of load_image_from_zip, also include case when path is not a zip file
+                zip_path = path.split(".zip")[0] + ".zip"
+                zip_basename = os.path.splitext(os.path.basename(zip_path))[0]
+                frame_number = int(path.split(".zip")[1][1:].split(".")[0])
+                potential_img_paths = {
+                    f'projects/0/prjs0797/Cholec80/Cholec80-splits-256px_1fps/{zip_basename}/{zip_basename}_{frame_number:06d}.png',
+                    f'{zip_basename}/{zip_basename}_{frame_number:06d}.png'}
+                # image_data = Image.open(path)
+                
+                for img_path in potential_img_paths:
+                    try:
+                        image_data = load_image_from_zip(zip_path, img_path)
+                        break
+                    except RuntimeError:
+                        continue
+                phase_label = self.dataset_samples[image_index]["phase_gt"]
+                # PIL可视化
+                # image_data.show()
+                # cv2可视化
+                # img = cv2.cvtColor(np.asarray(image_data), cv2.COLOR_RGB2BGR)
+                # cv2.imshow(str(num), img)
+                # cv2.waitKey()
+                sampled_image_list.append(image_data)
+                sampled_label_list.append(phase_label)
+            except:
+                raise RuntimeError(
+                    "Error occured in reading frames {} from video {} of path {} (Unique_id: {}).".format(
+                        frame_id_list[num],
+                        video_id,
+                        self.dataset_samples[image_index]["img_path"],
+                        image_index,
+                    )
+                )
+        video_data = np.stack(sampled_image_list)
+        phase_data = np.stack(sampled_label_list)
+
+        return video_data, phase_data, sampled_list
+
+
+    def _video_batch_loader_for_key_frames(self, duration, timestamp, video_id, index, cut_black):
+        # 永远控制的只有对应帧序号和整个视频序列有效视频数目，不受采样FPS影响，根据标签映射回对应image path
+        # 当前视频内帧序号为timestamp,
+        # 当前数据集内帧序号为index
+        # 为了保证偶数输入的前序帧以及后续帧数目保持一致，中间double了关键帧
+        # 如果为奇数，则中间帧位于中间，但是3D卷积不适用于偶数kernel及stride
+        right_len = self.clip_len // 2
+        left_len = self.clip_len - right_len
+        offset_value = index - timestamp
+
+        # load right
+        right_sample_rate = self.frame_sample_rate
+        cur_t = timestamp
+        right_frames = []
+        if right_len == left_len:
+            for i, _ in enumerate(range(0, right_len)):
+                right_frames.append(cur_t)
+                if self.frame_sample_rate == -1:
+                    right_sample_rate = random.randint(1, 5)
+                elif self.frame_sample_rate == 0:
+                    right_sample_rate = 2**i
+                elif self.frame_sample_rate == -2:
+                    right_sample_rate = 1 if 2 * i == 0 else 2 * i
+                if cur_t + right_sample_rate <= duration:
+                    cur_t += right_sample_rate
+        else:
+            for i, _ in enumerate(range(0, right_len)):
+                if self.frame_sample_rate == -1:
+                    right_sample_rate = random.randint(1, 5)
+                elif self.frame_sample_rate == 0:
+                    right_sample_rate = 2**i
+                elif self.frame_sample_rate == -2:
+                    right_sample_rate = 1 if 2 * i == 0 else 2 * i
+                if cur_t + right_sample_rate <= duration:
+                    cur_t += right_sample_rate
+                right_frames.append(cur_t)
+
+        # load left
+        left_sample_rate = self.frame_sample_rate
+        cur_t = timestamp
+        left_frames = []
+        for j, _ in enumerate(range(0, left_len)):
+            left_frames = [cur_t] + left_frames
+            if self.frame_sample_rate == -1:
+                left_sample_rate = random.randint(1, 5)
+            elif self.frame_sample_rate == 0:
+                left_sample_rate = 2**j
+            elif self.frame_sample_rate == -2:
+                left_sample_rate = 1 if 2 * j == 0 else 2 * j
+            if cur_t - left_sample_rate >= 0:
+                cur_t -= left_sample_rate
+
+        frame_id_list = left_frames + right_frames
+        assert len(frame_id_list) == self.clip_len
+        sampled_list = [i + offset_value for i in frame_id_list]
+        sampled_image_list = []
+        sampled_label_list = []
+        image_name_list = []
+        for num, image_index in enumerate(sampled_list):
+            try:
+                image_name_list.append(self.dataset_samples[image_index]["img_path"])
+                path = self.dataset_samples[image_index]["img_path"]
+                if cut_black:
+                    path = path.replace('frames', 'frames_cutmargin')
+                image_data = Image.open(path)
+                phase_label = self.dataset_samples[image_index]["phase_gt"]
+                # PIL可视化
+                # image_data.show()
+                # cv2可视化
+                # img = cv2.cvtColor(np.asarray(image_data), cv2.COLOR_RGB2BGR)
+                # cv2.imshow(str(num), img)
+                # cv2.waitKey()
+                sampled_image_list.append(image_data)
+                sampled_label_list.append(phase_label)
+            except:
+                raise RuntimeError(
+                    "Error occured in reading frames {} from video {} of path {} (Unique_id: {}).".format(
+                        frame_id_list[num],
+                        video_id,
+                        self.dataset_samples[image_index]["img_path"],
+                        image_index,
+                    )
+                )
+        video_data = np.stack(sampled_image_list)
+        phase_data = np.stack(sampled_label_list)
+        return video_data, phase_data, sampled_list
+
+    def __len__(self):
+        return len(self.dataset_samples)
+
+
+def build_dataset(is_train, test_mode, fps, args):
+    if args.data_set == "Cholec80":
+        mode = None
+        anno_path = None
+        if is_train is True:
+            mode = "train"
+            anno_path = os.path.join(
+                args.data_path, "labels_pkl", mode, fps + "train.pickle"
+            )
+        elif test_mode is True:
+            mode = "test"
+            anno_path = os.path.join(
+                args.data_path, "labels_pkl", mode, fps + "test.pickle"
+            )
+        else:
+            mode = "val"
+            anno_path = os.path.join(args.data_path, "labels_pkl", mode, fps + "val.pickle")
+
+        dataset = PhaseDataset_Cholec80_triplet(
+            anno_path=anno_path,
+            data_path=args.data_path,
+            mode=mode,
+            data_strategy="online",
+            output_mode="all_frame",
+            cut_black=False,
+            clip_len=8,
+            frame_sample_rate=4,  # 0表示指数级间隔，-1表示随机间隔设置, -2表示递增间隔
+            keep_aspect_ratio=True,
+            crop_size=args.input_size,
+            short_side_size=args.short_side_size,
+            new_height=256,
+            new_width=320,
+            args=args,
+        )
+        nb_classes = 13
+    assert nb_classes == args.nb_classes
+    print("%s %s - %s : Number of the class = %d" % ("Cholec80", mode, fps, args.nb_classes))
+
+    return dataset, nb_classes
+
+def plot_single_data(data, is_bgr=False, frames_per_row=8):
+    """
+    Plots frames from a single data input (tensor of shape [C, T, H, W]).
+    Args:
+        data (tensor): Tensor of shape [C, T, H, W], where:
+                        - C: Channels (e.g., 3 for RGB or BGR)
+                        - T: Number of frames
+                        - H: Height
+                        - W: Width
+        is_bgr (bool): Whether the input data is in BGR format. Default: False.
+        frames_per_row (int): Number of frames to display per row. Default: 8.
+    """
+    frames = data  # Shape: [C, T, H, W]
+    num_frames = frames.shape[1]  # Number of frames (T)
+    
+    # Calculate grid size
+    num_rows = math.ceil(num_frames / frames_per_row)  # Total rows needed
+    fig, axs = plt.subplots(num_rows, frames_per_row, figsize=(frames_per_row * 2, num_rows * 2))
+    axs = axs.ravel()  # Flatten axes array for easier indexing
+
+    for i in range(num_frames):
+        # Extract the i-th frame
+        frame = frames[:, i, :, :]  # Shape: [C, H, W]
+        frame = frame.permute(1, 2, 0)  # Change to (H, W, C)
+        frame = frame.cpu().numpy()
+
+        # Convert BGR to RGB if needed
+        if is_bgr:
+            frame = frame[:, :, ::-1]  # Swap channels from BGR to RGB
+
+        # Normalize the frame to [0, 1] range
+        frame = (frame - frame.min()) / (frame.max() - frame.min())
+        
+        # Display the frame
+        axs[i].imshow(frame)
+        axs[i].axis('off')  # Turn off axis labels
+
+    # Turn off unused axes
+    for i in range(num_frames, len(axs)):
+        axs[i].axis('off')
+
+    plt.tight_layout()
+    plt.show()
+
+
+if __name__ == "__main__":
+    from argparse import Namespace
+
+
+    # opts, ds_init = get_args()
+    opts = Namespace()
+    opts.data_path = "/projects/0/prjs0797/Cholec80"
+    opts.data_set = "Cholec80"
+    opts.data_strategy = "online"
+    opts.output_mode = "key_frame"
+    # TODO: check the implementation of get_args
+    opts.reprob = 0.25
+    # opts.aa= "rand-m7-n4-mstd0.5-inc1"
+    opts.aa='rand-m2-n1-mstd0.1-inc1'
+    opts.train_interpolation = "bicubic"
+    opts.remode = "pixel"
+    opts.recount = 1
+    opts.data_type = 'fp32'
+    print(opts)
+
+    dataset = PhaseDataset_Cholec80_triplet(
+        anno_path=os.path.join(opts.data_path, "labels_pkl", "train", "1-8-1fpstrain.pickle"),
+        data_path=opts.data_path,
+        mode="train",
+        data_strategy="online",
+        output_mode="key_frame",
+        cut_black=False,
+        clip_len=8,
+        frame_sample_rate=4,
+        crop_size=192,  # Adjusted down for smaller cropped regions
+        short_side_size=256,  # Adjusted up for flexibility in resizing
+        new_height=256,  # Consistent with short_side_size for uniform scaling
+        new_width=320, 
+        keep_aspect_ratio=True,
+        selected_labels=None,
+        args=opts,
+    )
+
+    print(len(dataset))
+    # data = dataset[269]
+    # print(data[0].shape, data[1], data[2], data[3])
+
+    for i in range(5, len(dataset), 1000):
+        data = dataset[i]
+        print(data[0].shape, data[1], data[2].shape, data[3], data[4].shape, data[5], data[6], data[7], data[8])
+        # plot_single_data(data[0],is_bgr = True)
+        # plot_single_data(data[2],is_bgr = True)
+
+    # plot_single_data(data[0])
